@@ -1,6 +1,8 @@
+from unittest.mock import patch
+
 from django.core.exceptions import FieldFetchBlocked
 from django.db import IntegrityError, connection, transaction
-from django.db.models import FETCH_PEERS, RAISE
+from django.db.models import FETCH_PEERS, RAISE, QuerySet
 from django.test import TestCase
 
 from .models import (
@@ -695,3 +697,152 @@ class OneToOneTests(TestCase):
             p1.restaurant._state.fetch_mode,
             FETCH_PEERS,
         )
+
+    def test_get_or_create_race_keeps_reverse_o2o_cache_consistent(self):
+        """
+        Regression test for #36489.
+
+        Simulate two concurrent Bar.get_or_create(place=...) calls
+        racing on the same OneToOneField. The loser of the insert must not
+        leave an unsaved instance cached on the reverse side (place.bar
+        with pk=None). After get_or_create(), place.bar must resolve to
+        the saved row.
+
+        Bar is used (not Restaurant) because Bar.place is not the primary
+        key, so bar.pk is genuinely None before save() and the stale-cache
+        bug can be observed.
+        """
+        place = Place.objects.create(name="Race Diner", address="Somewhere")
+
+        # We'll inject a concurrent get_or_create inside the first one by
+        # patching QuerySet._extract_model_params
+        original = QuerySet._extract_model_params
+        triggered = {"done": False}
+
+        def side_effect(self, defaults=None, **kwargs):
+            # Only re-enter once, and only for the same place kwarg.
+            if not triggered["done"] and kwargs.get("place") == place:
+                triggered["done"] = True
+                # Use a *fresh* instance of place to emulate a separate thread.
+                Bar.objects.get_or_create(place=Place.objects.get(pk=place.pk))
+            return original(self, defaults, **kwargs)
+
+        with patch(
+            "django.db.models.query.QuerySet._extract_model_params",
+            side_effect,
+        ):
+            bar, created = Bar.objects.get_or_create(place=place)
+            self.assertFalse(created)
+
+        # The reverse cache must not contain an unsaved Bar.
+        # Accessing place.bar should yield a saved row with a pk,
+        # and it should be the same row returned above.
+        self.assertIsNotNone(bar.pk)
+        self.assertIsNotNone(place.bar.pk)
+        self.assertEqual(place.bar.pk, bar.pk)
+        self.assertEqual(bar.place_id, place.pk)
+
+    def test_get_or_create_race_does_not_clear_valid_select_related_cache(self):
+        place = Place.objects.create(name="Silver Square", address="Somewhere")
+        Bar.objects.create(place=place)
+
+        # Prime a valid forward cache via select_related()
+        # (we don't clear this path).
+        fetched = Bar.objects.select_related("place").get(place=place)
+
+        # Run a no-op get_or_create (no IntegrityError path taken).
+        _, created = Bar.objects.get_or_create(place=place)
+        self.assertFalse(created)
+
+        # Using the forward cache should not cause a query.
+        with self.assertNumQueries(0):
+            _ = fetched.place.id
+
+    def test_update_or_create_race_keeps_reverse_o2o_cache_consistent(self):
+        """
+        Regression test for #36489 (update_or_create path).
+
+        Simulate two concurrent Bar.update_or_create(place=...) calls
+        racing on the same OneToOneField. The loser of the insert must not
+        leave an unsaved instance cached on the reverse side (place.bar
+        with pk=None). After update_or_create(), place.bar must resolve
+        to the saved row.
+        """
+        place = Place.objects.create(name="Update Race Diner", address="Somewhere")
+
+        # Inject a concurrent get_or_create inside the first one by
+        # patching QuerySet._extract_model_params.
+        original = QuerySet._extract_model_params
+        triggered = {"done": False}
+
+        def side_effect(self, defaults=None, **kwargs):
+            if not triggered["done"] and kwargs.get("place") == place:
+                triggered["done"] = True
+                # Use a fresh instance of place to emulate a separate thread.
+                Bar.objects.get_or_create(place=Place.objects.get(pk=place.pk))
+            return original(self, defaults, **kwargs)
+
+        with patch(
+            "django.db.models.query.QuerySet._extract_model_params", side_effect
+        ):
+            bar, created = Bar.objects.update_or_create(
+                place=place,
+                defaults={"serves_cocktails": False},
+            )
+            self.assertFalse(created)
+
+        # The reverse cache must not contain an unsaved Bar.
+        # Accessing place.bar should yield a saved row with a pk,
+        # and it should be the same row returned above.
+        self.assertIsNotNone(bar.pk)
+        self.assertIsNotNone(place.bar.pk)
+        self.assertEqual(place.bar.pk, bar.pk)
+        self.assertEqual(bar.place_id, place.pk)
+
+    def test_update_or_create_race_with_defaults_reverse_o2o_cache_consistent(self):
+        """
+        Regression test for #36489 (defaults/create_defaults path).
+
+        Simulate two concurrent Bar.update_or_create(place=...) calls
+        with non-trivial defaults. The loser of the insert must not leave an
+        unsaved instance cached on the reverse side (place.bar with pk=None).
+        After update_or_create(), place.bar must resolve to the saved row,
+        and the defaults must be consistent with the actual saved object.
+        """
+        place = Place.objects.create(name="Defaults Diner", address="Anywhere")
+
+        default_context = {"serves_cocktails": True}
+        alt_context = {"serves_cocktails": False}
+
+        # Inject a concurrent get_or_create inside the first one.
+        original = QuerySet._extract_model_params
+        triggered = {"done": False}
+
+        def side_effect(self, defaults=None, **kwargs):
+            if not triggered["done"] and kwargs.get("place") == place:
+                triggered["done"] = True
+                Bar.objects.update_or_create(
+                    place=Place.objects.get(pk=place.pk),
+                    defaults=alt_context,
+                )
+            return original(self, defaults, **kwargs)
+
+        with patch(
+            "django.db.models.query.QuerySet._extract_model_params", side_effect
+        ):
+            bar, created = Bar.objects.update_or_create(
+                place=place,
+                defaults=default_context,
+            )
+            self.assertFalse(created)
+
+        # The reverse cache must not contain an unsaved Bar.
+        self.assertIsNotNone(bar.pk)
+        self.assertIsNotNone(place.bar.pk)
+        self.assertEqual(place.bar.pk, bar.pk)
+        self.assertEqual(bar.place_id, place.pk)
+
+        # Ensure the actual persisted defaults match the winning insert,
+        # not some stale in-memory values.
+        db_bar = Bar.objects.get(pk=bar.pk)
+        self.assertEqual(db_bar.serves_cocktails, place.bar.serves_cocktails)

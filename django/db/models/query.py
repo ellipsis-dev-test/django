@@ -20,6 +20,7 @@ from django.db import (
     IntegrityError,
     NotSupportedError,
     connections,
+    models,
     router,
     transaction,
 )
@@ -1011,7 +1012,23 @@ class QuerySet(AltersData):
                     return self.create(**params), True
             except IntegrityError:
                 try:
-                    return self.get(**kwargs), False
+                    obj = self.get(**kwargs)
+
+                    # Conditional reverse OneToOne cache clearing
+                    get_field = self.model._meta.get_field
+                    for field_name, value in kwargs.items():
+                        if not isinstance(value, models.Model):
+                            continue
+                        try:
+                            field = get_field(field_name)
+                        except exceptions.FieldDoesNotExist:
+                            continue
+                        if getattr(field, "one_to_one", False):
+                            if field.remote_field.is_cached(value):
+                                cached = field.remote_field.get_cached_value(value)
+                                if cached is None or cached.pk is None:
+                                    field.remote_field.delete_cached_value(value)
+                    return obj, False
                 except self.model.DoesNotExist:
                     pass
                 raise
