@@ -552,7 +552,7 @@ class Queries1Tests(TestCase):
         self.assertSequenceEqual(Item.objects.filter(tags__in=[t]), [self.i4])
 
     def test_avoid_infinite_loop_on_too_many_subqueries(self):
-        x = Tag.objects.filter(pk=1)
+        x = Tag.objects.filter(pk=connection.ops.get_hardcoded_pk(1))
         local_recursion_limit = sys.getrecursionlimit() // 16
         msg = "Maximum recursion depth exceeded: too many subqueries."
         with self.assertRaisesMessage(RecursionError, msg):
@@ -560,7 +560,7 @@ class Queries1Tests(TestCase):
                 x = Tag.objects.filter(pk__in=x)
 
     def test_reasonable_number_of_subq_aliases(self):
-        x = Tag.objects.filter(pk=1)
+        x = Tag.objects.filter(pk=connection.ops.get_hardcoded_pk(1))
         for _ in range(20):
             x = Tag.objects.filter(pk__in=x)
         self.assertEqual(
