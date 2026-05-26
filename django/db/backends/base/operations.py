@@ -897,3 +897,14 @@ class BaseDatabaseOperations:
         an integer pk can be converted to bson.ObjectId().
         """
         return value
+
+    def get_nonexistent_pk(self, value):
+        """
+        Given the last created pk (an integer for the built-in backends which
+        use DEFAULT_AUTO_FIELD=BigAutoField), return a nonexistent primary key
+        value for use in tests.
+
+        Example use case: MongoDB uses DEFAULT_AUTO_FIELD=ObjectIdAutoField and
+        can use ObjectId() to generate a nonexistent ID.
+        """
+        return value + 1
