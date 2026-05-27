@@ -353,6 +353,11 @@ Tasks
 * :class:`~django.tasks.Task` and :class:`~django.tasks.TaskResult` instances
   can now be pickled and unpickled.
 
+Templates
+~~~~~~~~~
+
+* The :ttag:`now` template tag now supports resolving template variables.
+
 Tests
 ~~~~~
 
